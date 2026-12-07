@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SLAM · 双目与 IMU 位姿查看器</title>
+<style>
+:root{color-scheme:light dark;--font-size-base:15px;--foreground:light-dark(#172337,#eef2f7);--background:light-dark(#f8fafc,#15181e);--muted-foreground:light-dark(#48576b,#b9c3d0);--border:light-dark(#8697ac,#596576);--viz-series-1:light-dark(#155ac0,#87bcff);--viz-series-2:light-dark(#8d5408,#ffc46e)}
+*{box-sizing:border-box} body{margin:0;background:var(--background);color:var(--foreground);font:15px/1.6 system-ui,sans-serif}
+main{width:min(940px,100% - 32px);margin:32px auto 44px} h1{font-size:clamp(22px,4vw,31px);margin:0 0 12px}
+input,select,button{font:inherit;max-width:100%} button:not([hidden]){min-width:64px;padding:2px 12px}
+[hidden]{display:none!important} .text-small{font-size:13px} .text-muted{color:var(--muted-foreground)}
+.tabular-nums{font-variant-numeric:tabular-nums} input[type=range]{accent-color:var(--viz-series-1)}
+.inputs{display:flex;flex-wrap:wrap;gap:12px 22px;border-block:1px solid var(--border);padding:12px 0;margin:0 0 16px}
+.inputs label{display:grid;gap:3px;min-width:0} .inputs input[type=file]{max-width:220px}
+#input-status{display:block;min-height:1.6em;margin-bottom:12px}
+#recording-video{display:block;width:100%;max-height:340px;background:#16191e;margin-bottom:20px}
+</style>
+</head>
+<body>
+<main>
+<h1>双目与 IMU 位姿查看器</h1>
+<div class="inputs">
+  <label>位姿 JSON<input id="pose-file" type="file" accept=".json,application/json"></label>
+  <label>双目视频<input id="video-file" type="file" accept="video/*,.webm,.mp4" disabled></label>
+  <label>视频采样<select id="video-stride">
+    <option value="2">隔帧预览</option>
+    <option value="1">逐帧视频</option>
+  </select></label>
+</div>
+<output id="input-status" class="text-small text-muted" aria-live="polite">使用合成数据演示</output>
+<video id="recording-video" controls playsinline preload="metadata" hidden aria-label="与曝光时间轴同步的双目视频"></video>
+<section id="camera-pose" aria-label="左相机拍摄位置与朝向">
+  <div class="pose-header">
+    <h2>左相机位姿</h2>
+    <div id="pose-method" class="text-small text-muted">双目估计 · 相对尺度</div>
+  </div>
+  <canvas id="pose-chart" role="img" aria-label="首帧相机位置为原点的三维轨迹与方向。位置箭头指向当前曝光位置，朝向箭头沿当前光轴。"></canvas>
+  <div class="pose-legend text-small">
+    <span><i class="position-key"></i>首帧 → 当前拍摄位置</span>
+    <span><i class="direction-key"></i>当前相机朝向</span>
+    <span class="text-muted">拖动图形旋转视角</span>
+  </div>
+  <div class="pose-time">
+    <label for="pose-frame">曝光时间 <output id="pose-clock" class="tabular-nums"></output></label>
+    <span id="pose-frame-number" class="text-small text-muted tabular-nums"></span>
+  </div>
+  <div class="pose-controls">
+    <button id="pose-play" type="button" class="btn btn-primary" hidden>播放</button>
+    <input id="pose-frame" class="form-range" type="range" min="0" value="0" aria-describedby="pose-coordinates">
+  </div>
+  <output id="pose-coordinates" class="text-small tabular-nums"></output>
+</section>
+<style>
+#camera-pose{display:grid;gap:calc(var(--font-size-base, 15px) * .55);min-width:0;scroll-margin-top:16px}
+#camera-pose .pose-header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:5px 18px}
+#camera-pose .pose-header h2{margin:0}
+#pose-chart{display:block;width:100%;height:clamp(280px, 50vw, 430px);touch-action:pan-y}
+#camera-pose .pose-legend{display:flex;flex-wrap:wrap;gap:5px 16px;align-items:center}
+#camera-pose .pose-legend span{display:inline-flex;align-items:center;gap:6px}
+#camera-pose .pose-legend i{display:inline-block;width:14px;height:3px;border-radius:2px}
+#camera-pose .position-key{background:var(--viz-series-1,var(--blue,#7eb8fb))}
+#camera-pose .direction-key{background:var(--viz-series-2,var(--yellow,#f6c46f))}
+#camera-pose .pose-time{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-top:6px}
+#camera-pose .pose-controls{display:flex;align-items:center;gap:12px}
+#pose-frame{flex:1;min-width:0;margin:0}
+#pose-coordinates{min-height:1.5em}
+</style>
+<script>
+(() => {
+  const root = document.getElementById("camera-pose");
+  const canvas = root.querySelector("#pose-chart");
+  const input = root.querySelector("#pose-frame");
+  const play = root.querySelector("#pose-play");
+  const clock = root.querySelector("#pose-clock");
+  const frameNumber = root.querySelector("#pose-frame-number");
+  const coordinates = root.querySelector("#pose-coordinates");
+  const player = document.getElementById("recording-video");
+  let video = null;
+  const demo = (() => {
+    const frames = Array.from({length:601}, (_, i) => {
+      const t = i / 30;
+      const heading = .45 * Math.sin(t / 4);
+      const pitch = .15 * Math.sin(t / 2.8);
+      return [t, 1.3 * Math.sin(t / 3.6), 1.1 * (1 - Math.cos(t / 4.3)),
+        .6 * Math.sin(t / 2.9), Math.sin(heading) * Math.cos(pitch),
+        Math.cos(heading) * Math.cos(pitch), Math.sin(pitch)];
+    });
+    return {frames, gyroAssisted:false};
+  })();
+  let data = demo;
+  let frames = data.frames;
+  const context = canvas.getContext("2d");
+  let stride = 2;
+  let previewCount = 0;
+  let spacing, limit, forwardLength;
+  let selected = 0;
+  let azimuth = -.60;
+  let elevation = .41;
+  let motion = null;
+  let playing = false;
+  let animationStart = 0;
+  let playbackStart = 0;
+  let size = { width: 0, height: 0 };
+  function resizeScene() {
+    const extent = frames.reduce((max, row) => row[1] === null ? max
+      : Math.max(max, Math.abs(row[1]), Math.abs(row[2]), Math.abs(row[3])), 0);
+    spacing = Math.max(.1, Math.ceil(extent * 2.75) / 10);
+    limit = spacing * 4;
+    forwardLength = limit * .24;
+    previewCount = Math.ceil(frames.length / stride);
+    input.max = String(video ? (previewCount - 1) * stride : frames.length - 1);
+    input.step = video ? String(stride) : "1";
+    play.hidden = Boolean(video);
+    root.querySelector("#pose-method").textContent = data === demo ? "合成演示"
+      : data.gyroAssisted ? "双目位置 · IMU 辅助朝向" : "导入位姿 · 相对尺度";
+  }
+
+  const color = (styles, name, fallback) => styles.getPropertyValue(name).trim() || fallback;
+  function sceneColors() {
+    const styles = getComputedStyle(root);
+    return {
+      text: color(styles, "--foreground", styles.color),
+      muted: color(styles, "--muted-foreground", styles.color),
+      structure: color(styles, "--border", styles.color),
+      position: color(styles, "--viz-series-1", color(styles, "--blue", "#7eb8fb")),
+      forward: color(styles, "--viz-series-2", color(styles, "--yellow", "#f6c46f")),
+    };
+  }
+
+  function draw() {
+    const {width, height} = size;
+    if (!width || !height) return;
+    const colors = sceneColors();
+    const ca = Math.cos(azimuth), sa = Math.sin(azimuth);
+    const ce = Math.cos(elevation), se = Math.sin(elevation);
+    const scale = Math.min(width / 3.55, height / 3.42) / limit;
+    const project = ([x, y, z]) => {
+      const depth = -sa * x + ca * y;
+      return [width * .5 + (ca * x + sa * y) * scale,
+              height * .51 + (depth * se - z * ce) * scale];
+    };
+    const line = (a, b) => {
+      const [x, y] = project(a), [u, v] = project(b);
+      context.moveTo(x, y);
+      context.lineTo(u, v);
+    };
+    const dot = (point, radius, fill) => {
+      const [x,y] = project(point);
+      context.beginPath();
+      context.arc(x, y, radius, 0, Math.PI * 2);
+      context.fillStyle = fill;
+      context.fill();
+    };
+    const label = (point, text) => {
+      const [x,y] = project(point);
+      context.fillText(text, x, y);
+    };
+    const arrow = (start, end, fill, weight) => {
+      const [a,b] = project(start), [x,y] = project(end);
+      const length = Math.hypot(x-a,y-b);
+      if (length < 3) return;
+      const dx = (x-a)/length, dy = (y-b)/length;
+      const head = Math.min(11, length * .5);
+      context.strokeStyle = fill;
+      context.lineWidth = weight;
+      context.beginPath();
+      context.moveTo(a,b);
+      context.lineTo(x-dx*head*.45,y-dy*head*.45);
+      context.stroke();
+      context.beginPath();
+      context.moveTo(x,y);
+      context.lineTo(x-dx*head-dy*head*.48,y-dy*head+dx*head*.48);
+      context.lineTo(x-dx*head+dy*head*.48,y-dy*head-dx*head*.48);
+      context.closePath();
+      context.fillStyle = fill;
+      context.fill();
+    };
+    context.clearRect(0, 0, width, height);
+    context.lineCap = "round";
+    context.strokeStyle = colors.structure;
+    context.globalAlpha = .64;
+    context.lineWidth = 1;
+    context.beginPath();
+    const farX = sa >= 0 ? -limit : limit;
+    const farY = ca >= 0 ? limit : -limit;
+    for (let i = -4; i <= 4; i++) {
+      const m = i * spacing;
+      line([-limit,m,-limit], [limit,m,-limit]);
+      line([m,-limit,-limit], [m,limit,-limit]);
+      line([farX,m,-limit], [farX,m,limit]);
+      line([farX,-limit,m], [farX,limit,m]);
+      line([m,farY,-limit], [m,farY,limit]);
+      line([-limit,farY,m], [limit,farY,m]);
+    }
+    context.stroke();
+    context.globalAlpha = .63;
+    context.strokeStyle = colors.muted;
+    context.beginPath();
+    const origin = [0,0,0];
+    const axes = [[limit,0,0],[0,limit,0],[0,0,limit]];
+    for (const axis of axes) {
+      line(axis.map(value => -value), axis);
+      for (let i = -3; i <= 3; i++) {
+        if (i === 0) continue;
+        const mark = axis.map(value => value * i / 4);
+        const tick = [...mark];
+        tick[2] += axis[2] ? 0 : spacing * .14;
+        tick[0] += axis[2] ? spacing * .14 : 0;
+        line(mark, tick);
+      }
+    }
+    context.stroke();
+    context.globalAlpha = 1;
+    context.fillStyle = colors.text;
+    context.font = "12px system-ui,sans-serif";
+    context.textAlign = "center";
+    for (let i = 0; i < 3; i++) label(axes[i].map(value => value * 1.10), "XYZ"[i]);
+    const [ox,oy] = project(origin);
+    context.textAlign = "right";
+    context.fillStyle = colors.muted;
+    context.fillText("首帧原点",ox-9,oy+19);
+    context.fillText("坐标单位：双目基线", width-10, height-10);
+    context.strokeStyle = colors.position;
+    context.globalAlpha = .30;
+    context.lineWidth = 1.25;
+    context.beginPath();
+    let previous = null;
+    for (let i = 0; i <= selected; i += 6) {
+      const sample = frames[i];
+      if (sample[1] === null) {
+        previous = null;
+        continue;
+      }
+      const current = sample.slice(1,4);
+      if (previous) line(previous,current);
+      previous = current;
+    }
+    context.stroke();
+    context.globalAlpha = 1;
+    dot(origin,4,colors.text);
+    const row = frames[selected];
+    if (row[1] === null) return;
+    const position = row.slice(1,4);
+    const forward = row.slice(4).map((value, i) => position[i] + value * forwardLength);
+    arrow(origin,position,colors.position,3.4);
+    arrow(position,forward,colors.forward,2.8);
+    dot(position,4,colors.position);
+  }
+
+  function setFrame(value) {
+    const frame = Math.max(0,Math.min(Number(input.max),Math.round(value)));
+    selected = frame;
+    input.value = String(frame);
+    const row = frames[selected];
+    const time = row[0].toFixed(3) + " 秒";
+    clock.textContent = time;
+    input.setAttribute("aria-valuetext", time);
+    frameNumber.textContent = "帧 " + (selected + 1) + " / " + frames.length;
+    coordinates.textContent = row[1] === null ? "该时刻缺少可靠的双目匹配"
+      : row.slice(1,4).map((v,i) => "XYZ"[i] + " " + Number(v.toFixed(2)).toFixed(2)).join("　");
+    draw();
+  }
+  function fitCanvas() {
+    const bounds = canvas.getBoundingClientRect();
+    size = {width: bounds.width, height: bounds.height};
+    const ratio = Math.min(devicePixelRatio || 1,2);
+    canvas.width = Math.round(size.width*ratio);
+    canvas.height = Math.round(size.height*ratio);
+    context.setTransform(ratio,0,0,ratio,0,0);
+    draw();
+  }
+  new ResizeObserver(fitCanvas).observe(canvas);
+  new MutationObserver(draw).observe(document.documentElement, {attributes:true, attributeFilter:["class","data-theme","style"]});
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change",draw);
+  canvas.addEventListener("pointerdown", event => {
+    motion = {id:event.pointerId, x:event.clientX, y:event.clientY};
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener("pointermove", event => {
+    if (!motion || motion.id !== event.pointerId) return;
+    azimuth += (event.clientX - motion.x) * .009;
+    elevation = Math.max(-1.14,Math.min(1.14,elevation+(event.clientY-motion.y)*.008));
+    motion = {id:event.pointerId, x:event.clientX, y:event.clientY};
+    draw();
+  });
+  canvas.addEventListener("lostpointercapture", () => { motion = null; });
+  function playbackPosition(mediaTime = video?.currentTime, displayedFrame = false) {
+    if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
+    const frame = mediaTime * previewCount / video.duration;
+    const index = displayedFrame ? Math.round(frame) : Math.floor(frame);
+    setFrame(stride * Math.min(previewCount-1, index));
+  }
+  input.addEventListener("input", () => {
+    const target = Number(input.value);
+    setFrame(target);
+    if (video && Number.isFinite(video.duration)) video.currentTime = (target / stride + .35) * video.duration / previewCount;
+    if (playing) { playbackStart = frames[target][0]; animationStart = performance.now(); }
+  });
+  if (!player.requestVideoFrameCallback) player.addEventListener("timeupdate", () => playbackPosition());
+  player.addEventListener("seeked", () => playbackPosition());
+  if (player.requestVideoFrameCallback) {
+    const recordFrame = (_, {mediaTime}) => {
+      playbackPosition(mediaTime, true);
+      player.requestVideoFrameCallback(recordFrame);
+    };
+    player.requestVideoFrameCallback(recordFrame);
+  }
+  {
+    const tick = now => {
+      if (!playing) return;
+      const time = playbackStart + (now-animationStart)/1000;
+      if (time >= frames.at(-1)[0]) {
+        setFrame(frames.length-1);
+        playing = false;
+        play.textContent = "播放";
+        return;
+      }
+      let lo = 0, hi = frames.length - 1;
+      while (hi-lo > 1) {
+        const mid = (lo+hi) >> 1;
+        if (frames[mid][0] > time) hi = mid; else lo = mid;
+      }
+      if (lo !== selected) setFrame(lo);
+      requestAnimationFrame(tick);
+    };
+    play.addEventListener("click", () => {
+      playing = !playing;
+      play.textContent = playing ? "暂停" : "播放";
+      if (playing) {
+        if (selected === frames.length-1) setFrame(0);
+        playbackStart = frames[selected][0];
+        animationStart = performance.now();
+        requestAnimationFrame(tick);
+      }
+    });
+  }
+  const poseFile = document.getElementById("pose-file");
+  const videoFile = document.getElementById("video-file");
+  const strideChoice = document.getElementById("video-stride");
+  const notice = document.getElementById("input-status");
+  let videoUrl = null;
+  let selectedFile = 0;
+
+  function clearVideo() {
+    player.pause();
+    video = null;
+    player.hidden = true;
+    player.removeAttribute("src");
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    videoUrl = null;
+  }
+
+  function validFrames(value) {
+    const rows = value?.frames;
+    if (!Array.isArray(rows) || rows.length < 2 || rows.length > 250000) return false;
+    return rows.every((row, i) => {
+      if (!Array.isArray(row) || row.length !== 7 || !Number.isFinite(row[0])) return false;
+      if (i === 0 && (Math.abs(row[0]) > 1e-6 || row.slice(1, 4).some(x => x === null || Math.abs(x) > 1e-6))) return false;
+      if (i > 0 && row[0] <= rows[i - 1][0]) return false;
+      const values = row.slice(1);
+      return values.every(Number.isFinite) || (i > 0 && values.every(value => value === null));
+    });
+  }
+
+  poseFile.addEventListener("change", async () => {
+    const file = poseFile.files[0];
+    const selection = ++selectedFile;
+    if (!file) return;
+    try {
+      if (file.size > 32 * 1024 * 1024) throw new Error("文件超过 32 MB");
+      const value = JSON.parse(await file.text());
+      if (selection !== selectedFile) return;
+      if (!validFrames(value)) throw new Error("帧格式或时间顺序与 README 中的格式不符");
+      playing = false;
+      play.textContent = "播放";
+      clearVideo();
+      videoFile.value = "";
+      videoFile.disabled = false;
+      data = value;
+      frames = data.frames;
+      resizeScene();
+      setFrame(0);
+      notice.textContent = "已读取 " + frames.length.toLocaleString() + " 帧";
+    } catch (error) {
+      if (selection === selectedFile) notice.textContent = "无法读取位姿：" + error.message;
+    }
+  });
+
+  videoFile.addEventListener("change", () => {
+    const file = videoFile.files[0];
+    if (!file) return;
+    playing = false;
+    play.textContent = "播放";
+    clearVideo();
+    videoUrl = URL.createObjectURL(file);
+    video = player;
+    player.src = videoUrl;
+    player.hidden = false;
+    resizeScene();
+    setFrame(0);
+    notice.textContent = "已选择本地视频";
+  });
+  player.addEventListener("error", () => {
+    if (!video) return;
+    clearVideo();
+    resizeScene();
+    notice.textContent = "浏览器无法播放所选视频";
+  });
+  strideChoice.addEventListener("change", () => {
+    stride = Number(strideChoice.value);
+    resizeScene();
+    if (video) playbackPosition();
+  });
+
+  resizeScene();
+  setFrame(300);
+})();
+</script>
+</main>
+</body>
+</html>
